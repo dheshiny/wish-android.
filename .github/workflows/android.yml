@@ -1,0 +1,110 @@
+name: Build WISH APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v5
+
+      - name: Extract project ZIP (jika proyek masih berupa ZIP)
+        run: |
+          if [ -z "$(find . -name 'settings.gradle.kts' -not -path './.git/*' | head -1)" ]; then
+            ZIP=$(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' | head -1)
+            if [ -n "$ZIP" ]; then
+              echo "Mengekstrak $ZIP ..."
+              mkdir -p _project
+              unzip -q -o "$ZIP" -d _project
+            fi
+          fi
+
+      - name: Find project folder
+        run: |
+          echo "=== Isi repo ==="
+          find . -maxdepth 3 -not -path './.git/*' | sort | head -60
+          SETTINGS=$(find . -name 'settings.gradle.kts' -not -path './.git/*' | head -1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::settings.gradle.kts TIDAK ditemukan di repo. File proyek belum terunggah lengkap."
+            exit 1
+          fi
+          DIR=$(dirname "$SETTINGS")
+          echo "Proyek ditemukan di: $DIR"
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+
+      - name: Patch settings (hapus plugin foojay yang tidak diperlukan)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          sed -i '/foojay-resolver-convention/d' settings.gradle.kts
+          echo "=== settings.gradle.kts setelah dipatch ==="
+          cat settings.gradle.kts
+
+      - name: Patch UI (sembunyikan tombol speaker/musik)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          F=app/src/main/java/com/example/MainActivity.kt
+          sed -i 's/^        IconButton(/        if (false) IconButton(/' "$F"
+          grep -n "if (false) IconButton" "$F"
+
+      - name: Ganti ikon aplikasi (jika ada logo.png / logo.jpg di root repo)
+        run: |
+          LOGO=$(ls logo.png logo.jpg logo.jpeg 2>/dev/null | head -1 || true)
+          if [ -z "$LOGO" ]; then
+            echo "Tidak ada logo.png/logo.jpg di root repo, ikon bawaan dipakai."
+            exit 0
+          fi
+          echo "Memakai logo: $LOGO"
+          SRC="$GITHUB_WORKSPACE/$LOGO"
+          RES="$GITHUB_WORKSPACE/$PROJECT_DIR/app/src/main/res"
+          # Ikon adaptive (Android 8+): ganti gambar emblem, latar disamakan dengan warna latar ikon
+          convert "$SRC" -background "#080B10" -alpha remove -alpha off \
+            -resize 1024x1024 -gravity center -extent 1024x1024 -quality 95 \
+            "$RES/drawable/wish_launcher_emblem_1797512657905.jpg"
+          # Ikon lama (Android 7) semua ukuran
+          for pair in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            d=${pair%%:*}; sz=${pair##*:}
+            for n in ic_launcher ic_launcher_round; do
+              convert "$SRC" -background "#080B10" -alpha remove -alpha off \
+                -resize ${sz}x${sz} -gravity center -extent ${sz}x${sz} \
+                "$RES/mipmap-$d/$n.png"
+            done
+          done
+          echo "Ikon diganti."
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Create debug keystore
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          rm -f debug.keystore
+          keytool -genkeypair -v \
+            -keystore debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: WISH-debug-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
